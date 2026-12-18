@@ -628,3 +628,75 @@ test("parseCSVToEntries: overlay entries match buildOverlayEntries for the same 
   const pick = (e) => ({ type: e.type || "blank", start: e.start, end: e.end, score: e.score, hl: !!e.highlight, note: e.highlightNote || null });
   assert.deepEqual(imported.map(pick), live.map(pick));
 });
+
+// ---------- parseCSVToEntries: parent (spectator) highlight rows ----------
+// generateCSV appends parent highlights after all points (ScoringTeam=PARENT,
+// empty Set/Points). The importer used to read them as "Set 1 0:0" points placed
+// after the last point, so overlay timestamps went backwards and MP4 encoding
+// failed ("Timestamps must be monotonically increasing").
+
+function matchWithParents() {
+  const E = 1700000000000;
+  const mk = (off, setNum, a, b, setsA, setsB, team, hl, note) => ({
+    timestamp: E + off, wallClock: E + off, setNum, pointsA: a, pointsB: b, setsA, setsB,
+    team, correction: false, highlight: hl || false, highlightNote: note || "",
+    setWon: Math.max(a, b) >= 25 && Math.abs(a - b) >= 2,
+  });
+  const log = [
+    mk(10000, 1, 1, 0, 0, 0, "A"),
+    mk(50000, 1, 2, 0, 0, 0, "A"),
+    mk(90000, 1, 3, 0, 0, 0, "A", true, "Spike"),
+    mk(130000, 1, 25, 1, 0, 0, "A"),
+    mk(500000, 2, 0, 1, 1, 0, "B"),
+    mk(540000, 2, 1, 1, 1, 0, "A"),
+    mk(600000, 2, 2, 1, 1, 0, "A"),
+  ];
+  const parents = [
+    { clientTimestamp: E + 60000, name: "Ana", note: "Great block", deleted: false }, // inside 2-0
+    { clientTimestamp: E + 300000, name: null, note: "Que bien!", deleted: false },   // set break (QR screen)
+    { clientTimestamp: E + 545000, name: null, note: null, deleted: false },          // inside 1-1, Anon, no note
+  ];
+  return { E, log, parents };
+}
+
+test("parseCSVToEntries: parent highlight rows are not read as points; entries stay in time order", () => {
+  const { E, log, parents } = matchWithParents();
+  const csv = helpers.generateCSV(log, E, "A", "B", "", parents);
+  const res = helpers.parseCSVToEntries(csv);
+  assert.ok(!res.error, res.error);
+  assert.equal(res.pointLog.length, log.length, "only real points in pointLog");
+  assert.equal(res.parentHighlights.length, 3);
+  for (let i = 1; i < res.entries.length; i++) {
+    assert.ok(res.entries[i].start >= res.entries[i - 1].start,
+      "entry " + i + " starts before the previous one (" + res.entries[i].start + " < " + res.entries[i - 1].start + ")");
+  }
+  assert.ok(!res.entries.some((e) => e.type === "score" && e.score.includes("0 : 0") && e.set_info === "Set 1"),
+    "no bogus Set 1 0:0 entries from parent rows");
+  const last = res.entries[res.entries.length - 1];
+  assert.ok(last.score.includes("2 : 1"), "the last real point is still shown at the end");
+});
+
+test("parseCSVToEntries: parent highlights decode name and note (Anon → no name)", () => {
+  const { E, log, parents } = matchWithParents();
+  const res = helpers.parseCSVToEntries(helpers.generateCSV(log, E, "A", "B", "", parents));
+  // JSON compare: objects built inside the harness vm context have a different realm.
+  const ph = JSON.stringify(res.parentHighlights.map((p) => [p.clientTimestamp, p.name, p.note]));
+  assert.equal(ph, JSON.stringify([[60000, "Ana", "Great block"], [300000, null, "Que bien!"], [545000, null, null]]));
+});
+
+test("parseCSVToEntries: overlay entries with parent highlights match buildOverlayEntries", () => {
+  const { E, log, parents } = matchWithParents();
+  const csv = helpers.generateCSV(log, E, "A", "B", "", parents);
+  const imported = helpers.parseCSVToEntries(csv).entries;
+  const live = helpers.buildOverlayEntries(log, E, "A", "B", "", 0, parents);
+  const pick = (e) => ({ type: e.type || "blank", start: e.start, end: e.end, score: e.score, hl: !!e.highlight, note: e.highlightNote || null });
+  assert.deepEqual(imported.map(pick), live.map(pick));
+});
+
+test("parseCSVToEntries: imported parent highlights reach YouTube chapters", () => {
+  const { E, log, parents } = matchWithParents();
+  const res = helpers.parseCSVToEntries(helpers.generateCSV(log, E, "A", "B", "", parents));
+  const chapters = helpers.buildYouTubeChapterList(res.pointLog, 0, "A", "B", 0, res.parentHighlights);
+  assert.ok(chapters.some((c) => c.text.includes("Ana: Great block")), "parent chapter present");
+  assert.ok(!chapters.some((c) => c.text.includes("0-0")), "no bogus 0-0 chapter");
+});
