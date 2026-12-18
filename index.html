@@ -336,7 +336,7 @@ var OVERLAY_STAR_SEC = 5;
 var HIGHLIGHT_RALLY_LEAD_MS = 60000;
 var LOCALSTORAGE_KEY = "scorelayer_match_autosave";
 var LOCALSTORAGE_PARENT_NAME_KEY = "scorelayer_parent_name";
-var APP_VERSION = "3.4.12-beta";
+var APP_VERSION = "4.0";
 var DONATE_URL = "https://revolut.me/jpasotto";
 
 // --- Live Share (Firebase RTDB) ---
@@ -1203,6 +1203,79 @@ function generateHighlightsSRT(pointLog, syncTimestamp, teamA, teamB, setNumberO
 }
 
 // --- Build entries array from pointLog (shared by MP4 generator and chroma script) ---
+// Merge parent highlights: each non-deleted parent submission marks the
+// overlay 'score' entry whose [start,end) window contains its offset, so the
+// recorded video gets the same ★ treatment as scorekeeper-tagged stars.
+// Shared by buildOverlayEntries (live export) and parseCSVToEntries (CSV import)
+// so both paths treat spectator highlights the same way. Mutates and returns
+// `entries`; the caller drops zero-length entries afterwards.
+function mergeParentHighlights(entries, parentHighlights, syncTimestamp) {
+  if (!parentHighlights || parentHighlights.length === 0) return entries;
+  for (var ph = 0; ph < parentHighlights.length; ph++) {
+    var h = parentHighlights[ph];
+    if (!h || h.deleted) continue;
+    if (typeof h.clientTimestamp !== "number") continue;
+    var tSec = (h.clientTimestamp - syncTimestamp) / 1000;
+    if (tSec < 0) continue;
+    var target = null, targetIdx = -1;
+    for (var k = 0; k < entries.length; k++) {
+      var e = entries[k];
+      if (e.blank || e.type !== "score") continue;
+      if (tSec >= e.start && tSec < e.end) { target = e; targetIdx = k; break; }
+    }
+    if (!target) continue;
+    var parentBlurb = [
+      h.tag ? (TECH_HIGHLIGHT_TAG_LABELS[h.tag] || h.tag) : null,
+      h.name || null,
+      h.note || null
+    ].filter(Boolean).join(" · ");
+    if (!parentBlurb) parentBlurb = "Parent highlight";
+    // Back-propagate the ★ to the rally entry — the previous point's score in
+    // the same set — mirroring the scorekeeper highlight behavior above, so a
+    // spectator highlight also marks the play that produced the score (not just
+    // the 5s after it). Skip blanks, non-score entries, and split siblings of
+    // the matched point (same score string).
+    var rallyIdx = targetIdx - 1;
+    while (rallyIdx >= 0 && (entries[rallyIdx].blank || entries[rallyIdx].type !== 'score' || entries[rallyIdx].score === target.score)) {
+      rallyIdx--;
+    }
+    if (rallyIdx >= 0 && entries[rallyIdx].set_info === target.set_info) {
+      var rally = entries[rallyIdx];
+      rally.highlight = true;
+      rally.highlightNote = rally.highlightNote
+        ? rally.highlightNote + " + " + parentBlurb
+        : parentBlurb;
+    }
+    if (target.highlight) {
+      // Already lit (scorekeeper ★ or an earlier parent) — just append the
+      // note; leave the existing timing/split alone.
+      target.highlightNote = target.highlightNote
+        ? target.highlightNote + " + " + parentBlurb
+        : parentBlurb;
+    } else if ((target.end - target.start) > OVERLAY_STAR_SEC) {
+      // Cap the parent star to the same short tail (issue #51): shrink the
+      // matched entry to a lit head and insert an unlit tail after it.
+      var pOrigEnd = target.end;
+      var pSplit = Math.round((target.start + OVERLAY_STAR_SEC) * 1000) / 1000;
+      target.end = pSplit;
+      target.highlight = true;
+      target.highlightNote = parentBlurb;
+      entries.splice(targetIdx + 1, 0, {
+        type: 'score',
+        start: pSplit,
+        end:   pOrigEnd,
+        score: target.score, set_info: target.set_info,
+        title: target.title, sets_score: target.sets_score,
+        highlight: false, highlightNote: null
+      });
+    } else {
+      target.highlight = true;
+      target.highlightNote = parentBlurb;
+    }
+  }
+  return entries;
+}
+
 function buildOverlayEntries(pointLog, syncTimestamp, teamA, teamB, matchTitle, setNumberOffset, parentHighlights) {
   if (!syncTimestamp || pointLog.length === 0) return [];
   var title = (matchTitle || "").trim();
@@ -1324,73 +1397,7 @@ function buildOverlayEntries(pointLog, syncTimestamp, teamA, teamB, matchTitle, 
     }
   }
 
-  // Merge parent highlights: each non-deleted parent submission marks the
-  // overlay 'score' entry whose [start,end) window contains its offset, so the
-  // recorded video gets the same ★ treatment as scorekeeper-tagged stars.
-  if (parentHighlights && parentHighlights.length > 0) {
-    for (var ph = 0; ph < parentHighlights.length; ph++) {
-      var h = parentHighlights[ph];
-      if (!h || h.deleted) continue;
-      if (typeof h.clientTimestamp !== "number") continue;
-      var tSec = (h.clientTimestamp - syncTimestamp) / 1000;
-      if (tSec < 0) continue;
-      var target = null, targetIdx = -1;
-      for (var k = 0; k < entries.length; k++) {
-        var e = entries[k];
-        if (e.blank || e.type !== "score") continue;
-        if (tSec >= e.start && tSec < e.end) { target = e; targetIdx = k; break; }
-      }
-      if (!target) continue;
-      var parentBlurb = [
-        h.tag ? (TECH_HIGHLIGHT_TAG_LABELS[h.tag] || h.tag) : null,
-        h.name || null,
-        h.note || null
-      ].filter(Boolean).join(" · ");
-      if (!parentBlurb) parentBlurb = "Parent highlight";
-      // Back-propagate the ★ to the rally entry — the previous point's score in
-      // the same set — mirroring the scorekeeper highlight behavior above, so a
-      // spectator highlight also marks the play that produced the score (not just
-      // the 5s after it). Skip blanks, non-score entries, and split siblings of
-      // the matched point (same score string).
-      var rallyIdx = targetIdx - 1;
-      while (rallyIdx >= 0 && (entries[rallyIdx].blank || entries[rallyIdx].type !== 'score' || entries[rallyIdx].score === target.score)) {
-        rallyIdx--;
-      }
-      if (rallyIdx >= 0 && entries[rallyIdx].set_info === target.set_info) {
-        var rally = entries[rallyIdx];
-        rally.highlight = true;
-        rally.highlightNote = rally.highlightNote
-          ? rally.highlightNote + " + " + parentBlurb
-          : parentBlurb;
-      }
-      if (target.highlight) {
-        // Already lit (scorekeeper ★ or an earlier parent) — just append the
-        // note; leave the existing timing/split alone.
-        target.highlightNote = target.highlightNote
-          ? target.highlightNote + " + " + parentBlurb
-          : parentBlurb;
-      } else if ((target.end - target.start) > OVERLAY_STAR_SEC) {
-        // Cap the parent star to the same short tail (issue #51): shrink the
-        // matched entry to a lit head and insert an unlit tail after it.
-        var pOrigEnd = target.end;
-        var pSplit = Math.round((target.start + OVERLAY_STAR_SEC) * 1000) / 1000;
-        target.end = pSplit;
-        target.highlight = true;
-        target.highlightNote = parentBlurb;
-        entries.splice(targetIdx + 1, 0, {
-          type: 'score',
-          start: pSplit,
-          end:   pOrigEnd,
-          score: target.score, set_info: target.set_info,
-          title: target.title, sets_score: target.sets_score,
-          highlight: false, highlightNote: null
-        });
-      } else {
-        target.highlight = true;
-        target.highlightNote = parentBlurb;
-      }
-    }
-  }
+  mergeParentHighlights(entries, parentHighlights, syncTimestamp);
 
   return entries.filter(function(e) { return e.end > e.start; });
 }
@@ -1957,6 +1964,7 @@ function parseCSVToEntries(csvText, matchTitle) {
   var iHLNote = cols.indexOf("HighlightNote");
   var iWall = cols.indexOf("WallClock");
   var iIndex = cols.indexOf("Index");
+  var iTeam = cols.indexOf("ScoringTeam");
 
   if (iOffset === -1 || iSet === -1 || iPA === -1 || iPB === -1) {
     return { error: "CSV missing required columns: VideoOffset_ms, Set, PointsA, PointsB" };
@@ -1968,6 +1976,7 @@ function parseCSVToEntries(csvText, matchTitle) {
   for (var t = 1; t < lines.length; t++) {
     var testRow = parseCSVRow(lines[t]);
     if (iCorr !== -1 && testRow[iCorr] && testRow[iCorr].trim() === "Y") continue;
+    if (iTeam !== -1 && (testRow[iTeam] || "").trim() === "PARENT") continue;
     if (iDisplay !== -1 && testRow[iDisplay]) {
       var display = testRow[iDisplay].replace(/"/g, "").trim();
       var match = display.match(/^(.+?)\s+\d+\s*-\s*\d+\s+(.+)$/);
@@ -1984,17 +1993,29 @@ function parseCSVToEntries(csvText, matchTitle) {
   // back to a timeline derived from WallClock, anchored at the first data row.
   var wallBaseMs = null;
   var dataRows = [];
+  // Parent (spectator) highlights: generateCSV appends them after all points
+  // with ScoringTeam=PARENT and empty Set/Points columns. They are not points:
+  // treating them as points put "Set 1 0:0" entries after the last point, so
+  // overlay timestamps went backwards and MP4 encoding failed. Collect them
+  // and merge them as ★ the way buildOverlayEntries does.
+  var parentRows = [];
   for (var i = 1; i < lines.length; i++) {
     if (!lines[i].trim()) continue;
     var row = parseCSVRow(lines[i]);
     if (iCorr !== -1 && row[iCorr] && row[iCorr].trim() === "Y") continue;
+    var isParent = iTeam !== -1 && (row[iTeam] || "").trim() === "PARENT";
     var offset = parseInt(row[iOffset], 10);
     if (isNaN(offset)) {
       var wallMs = iWall !== -1 ? parseClockToMs(row[iWall]) : null;
       if (wallMs === null) continue;
+      if (isParent && wallBaseMs === null) continue; // no point to anchor the wall-clock timeline yet
       if (wallBaseMs === null) wallBaseMs = wallMs;
       offset = wallMs - wallBaseMs;
       if (offset < 0) offset += 24 * 3600 * 1000; // match crossed midnight
+    }
+    if (isParent) {
+      parentRows.push(parseParentCSVRow(row, iDisplay, iHLNote, offset));
+      continue;
     }
     dataRows.push({
       rowLabel: iIndex !== -1 && row[iIndex] ? row[iIndex].trim() : String(i),
@@ -2150,9 +2171,24 @@ function parseCSVToEntries(csvText, matchTitle) {
     });
   }
 
+  // pointLog/entries use offset_ms as the timeline, so the "sync" is 0.
+  mergeParentHighlights(entries, parentRows, 0);
   entries = entries.filter(function(e) { return e.end > e.start; });
-  var highlightCount = pointLog.filter(function(p) { return p.highlight; }).length;
-  return { timingWarning: timing.warning, entries: entries, pointLog: pointLog, highlightCount: highlightCount, teamA: teamA, teamB: teamB, rowCount: dataRows.length, csvTitle: csvTitle };
+  var highlightCount = pointLog.filter(function(p) { return p.highlight; }).length + parentRows.length;
+  return { timingWarning: timing.warning, entries: entries, pointLog: pointLog, parentHighlights: parentRows, highlightCount: highlightCount, teamA: teamA, teamB: teamB, rowCount: dataRows.length, csvTitle: csvTitle };
+}
+
+// Inverse of generateCSV's parent-highlight row:
+//   HighlightNote = "<name>: <note>" (or just "<note>"), ScoreDisplay = "⭐ <name>" or "⭐ Anon".
+// Returns the shape mergeParentHighlights / buildYouTubeChapterList expect,
+// on the import timeline (clientTimestamp = offset_ms, sync = 0).
+function parseParentCSVRow(row, iDisplay, iHLNote, offsetMs) {
+  var display = iDisplay !== -1 ? (row[iDisplay] || "").replace(/"/g, "").trim() : "";
+  var name = display.replace(/^\u2b50\s*/, "").trim();
+  if (name === "Anon") name = "";
+  var note = iHLNote !== -1 ? (row[iHLNote] || "").replace(/"/g, "").trim() : "";
+  if (name && note.indexOf(name + ": ") === 0) note = note.slice(name.length + 2);
+  return { clientTimestamp: offsetMs, name: name || null, note: note || null, deleted: false };
 }
 
 function parseCSVRow(line) {
@@ -4276,7 +4312,7 @@ function VolleyballTracker() {
               )}
               <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
                 <button className="btn btn-secondary" onClick={function() {
-                  var chapters = buildYouTubeChapterList(csvParseResult.pointLog, 0, csvParseResult.teamA, csvParseResult.teamB, 0);
+                  var chapters = buildYouTubeChapterList(csvParseResult.pointLog, 0, csvParseResult.teamA, csvParseResult.teamB, 0, csvParseResult.parentHighlights || []);
                   if (!chapters.length) { window.alert("No points recorded."); return; }
                   var content = chapters.map(function(c) { return msToChapterTime(c.timeMs) + " " + c.text; }).join("\n");
                   var fname = (csvParseResult.teamA + "_vs_" + csvParseResult.teamB).replace(/\s+/g, "_") + "_chapters.txt";
@@ -4286,7 +4322,7 @@ function VolleyballTracker() {
                   <>
                     <div className="highlight-section-label">{"\u2605"} {csvParseResult.highlightCount} highlight{csvParseResult.highlightCount !== 1 ? "s" : ""} in CSV</div>
                     <button className="btn btn-secondary" onClick={function() {
-                      var content = generateHighlightsSRT(csvParseResult.pointLog, 0, csvParseResult.teamA, csvParseResult.teamB, 0);
+                      var content = generateHighlightsSRT(csvParseResult.pointLog, 0, csvParseResult.teamA, csvParseResult.teamB, 0, csvParseResult.parentHighlights || []);
                       if (!content) { window.alert("No highlights found."); return; }
                       var fname = (csvParseResult.teamA + "_vs_" + csvParseResult.teamB).replace(/\s+/g, "_") + "_highlights.srt";
                       setExportModal({ type: "hlsrt", content: content, filename: fname });
