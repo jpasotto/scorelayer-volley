@@ -34,8 +34,9 @@ test("shouldAutosave: true once the match has started, even with no points", () 
   assert.equal(helpers.shouldAutosave(warmupState({ pointLog: [] })), true);
 });
 
-test("shouldAutosave: false on the setup screen (match not started)", () => {
-  assert.equal(helpers.shouldAutosave(warmupState({ matchStarted: false })), false);
+test("shouldAutosave: setup screen saves only once synced", () => {
+  assert.equal(helpers.shouldAutosave(warmupState({ matchStarted: false })), true);
+  assert.equal(helpers.shouldAutosave(warmupState({ matchStarted: false, syncTimestamp: null })), false);
   assert.equal(helpers.shouldAutosave(null), false);
 });
 
@@ -52,7 +53,20 @@ test("a synced match with no points survives a reload", () => {
   assert.equal(saved.pointLog.length, 0);
 });
 
-test("a setup-screen autosave is still not offered for restore", () => {
+test("synced on the setup screen (Start match not pressed) survives a reload", () => {
   helpers.autosaveState(warmupState({ matchStarted: false }));
+  const saved = helpers.loadAutosave();
+  assert.ok(saved, "restore must be offered");
+  assert.equal(saved.matchStarted, false);
+  assert.equal(saved.syncTimestamp, 1700000000000);
+});
+
+test("setup screen without sync is not offered for restore", () => {
+  helpers.autosaveState(warmupState({ matchStarted: false, syncTimestamp: null }));
   assert.equal(helpers.loadAutosave(), null);
+});
+
+test("the warm-up flag is persisted", () => {
+  helpers.autosaveState(warmupState({ warmupSet: true }));
+  assert.equal(helpers.loadAutosave().warmupSet, true);
 });

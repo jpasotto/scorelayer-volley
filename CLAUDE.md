@@ -23,7 +23,9 @@ The harness (`tests/harness.mjs`) reads `index.html`, slices the region between 
 
 `tests/wakelock.test.mjs` covers the spectator wake-lock controller.
 
-`tests/autosave.test.mjs` covers autosave during the warm-up (a started, synced match with no points must survive a reload).
+`tests/autosave.test.mjs` covers autosave during the warm-up (a synced match with no points must survive a reload, also before Start Match).
+
+`tests/warmup.test.mjs` covers the warm-up set (labels, set score, tie-break target, overlay set break, CSV round trip).
 
 `tests/livesync.test.mjs` covers the Live Share timeout/retry behaviour of `withTimeout` and `initFirebase` against a stubbed `firebase` (issue #63).
 
@@ -82,6 +84,8 @@ Live Share is built into `index.html`. With Firebase configured, a scorekeeper c
 **State updaters must be pure (2026-10-03 incident):** React may run a `setState(function(s) {…})` updater more than once, and replays it on later renders while an older non-urgent update is still queued. Take `Date.now()` and do Firebase writes **outside** updaters (use `stateRef.current` in async callbacks; `mirrorOnce` for non-idempotent pushes). A `setImmediate` shim before React loads keeps the scheduler off `MessageChannel`, which iOS Safari can lose while the tab is suspended, and a render watchdog (`RENDER_WATCHDOG_MS`) offers Reload if non-urgent renders still stall.
 
 **Rejoin after Restore:** the autosave keeps `matchId`, but `role`/`isShared` are not persisted. `restoreAutosave` calls `rejoinShare`, which signs in, reads the match (`sync.rejoinMatch`), and, if `meta.scorekeeperUid` is still this device's anonymous uid, sets the role back to `scorekeeper` and pushes what the server missed (`sync.resyncMatch`, planned by the pure `planPointResync`: append the missing tail, or replace the whole log if they diverged). If the device isn't the owner any more, the stale `matchId` is cleared; a network failure keeps it and offers Retry.
+
+**Warm-up set:** `state.warmupSet` (persisted in the autosave) marks set 1 as a warm-up. It can be toggled only while set 1 is being played (`canToggleWarmup`), so no recorded set score is ever rewritten. `scorePoint` and `replayPointLog` (used by undo) keep the warm-up result in `setHistory` with `warmup:true` but never add it to `setsA`/`setsB`. Labels use `effectiveSetOffset(state)` (−1 while the flag is on, otherwise the manual `setNumberOffset`); `buildMetaPatch` mirrors that effective value as `setNumberOffset`, so spectators need no new field and `firebase-rules.json` is unchanged. The CSV `Set` column holds the displayed set number (0 for the warm-up); `parseCSVToEntries` labels with `formatSetLabel`. At a set break the overlay and importer take the new set score from the next point's `setsA`/`setsB`, so a warm-up never shows as a won set.
 
 **Spectator screen wake lock:** `SpectatorView` keeps a propped-up tablet from dimming or locking via `createWakeLock` (inside the tested sentinel region). It requests the native Screen Wake Lock and re-requests on `visibilitychange` (the browser drops it when the tab is hidden). If the native lock is missing or denied (iOS Low Power Mode, older iOS), it falls back to `createVideoKeepAwake`, a hidden silent looping 1.5 KB mp4 that iOS treats like video playback. The first tap on the page retries both (browsers may need a user gesture). The status line under the banner shows the result: green-grey "Screen stays on…" (with "(video mode)" for the fallback) or an amber warning with the rejection reason in brackets, e.g. `[NotAllowedError]`. Covered by `tests/wakelock.test.mjs`.
 
