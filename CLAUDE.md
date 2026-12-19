@@ -23,6 +23,8 @@ The harness (`tests/harness.mjs`) reads `index.html`, slices the region between 
 
 `tests/wakelock.test.mjs` covers the spectator wake-lock controller.
 
+`tests/autosave.test.mjs` covers autosave during the warm-up (a started, synced match with no points must survive a reload).
+
 `tests/livesync.test.mjs` covers the Live Share timeout/retry behaviour of `withTimeout` and `initFirebase` against a stubbed `firebase` (issue #63).
 
 Fixtures live under `tests/fixtures/`. CI runs the suite on every PR via `.github/workflows/test.yml`.

@@ -336,7 +336,7 @@ var OVERLAY_STAR_SEC = 5;
 var HIGHLIGHT_RALLY_LEAD_MS = 60000;
 var LOCALSTORAGE_KEY = "scorelayer_match_autosave";
 var LOCALSTORAGE_PARENT_NAME_KEY = "scorelayer_parent_name";
-var APP_VERSION = "4.0";
+var APP_VERSION = "4.0.1";
 var DONATE_URL = "https://revolut.me/jpasotto";
 
 // --- Live Share (Firebase RTDB) ---
@@ -784,6 +784,13 @@ function createInitialState() {
 var SCREEN = { SETUP: "setup", MATCH: "match", CSV_IMPORT: "csv_import", SPECTATOR: "spectator" };
 
 // --- LocalStorage autosave ---
+// Save from the moment the match screen opens, not from the first point:
+// iOS can discard a backgrounded tab during the warm-up, and the sync,
+// team names and matchId must survive that reload.
+function shouldAutosave(state) {
+  return !!(state && state.matchStarted);
+}
+
 function autosaveState(state) {
   try {
     localStorage.setItem(LOCALSTORAGE_KEY, JSON.stringify({
@@ -3619,12 +3626,26 @@ function VolleyballTracker() {
     prevMatchOver.current = state.matchOver;
   });
 
-  // Autosave on every state change during match
+  // Autosave on every state change during match (including before the first
+  // point, so a sync made during the warm-up survives a tab discard).
   useEffect(function() {
-    if (state.matchStarted && state.pointLog.length > 0) {
-      autosaveState(state);
-    }
+    if (shouldAutosave(state)) autosaveState(state);
   }, [state]);
+
+  // Flush the latest state when the page is hidden or unloaded: the last
+  // moment we are guaranteed to run before iOS may discard the tab.
+  useEffect(function() {
+    function flush() {
+      if (shouldAutosave(stateRef.current)) autosaveState(stateRef.current);
+    }
+    function onVisibility() { if (document.visibilityState === "hidden") flush(); }
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", flush);
+    return function() {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", flush);
+    };
+  }, []);
 
   const startMatch = useCallback(function() {
     setState(function(s) { return { ...s, matchStarted: true, teamA: s.teamA.trim() || "Home", teamB: s.teamB.trim() || "Away" }; });
@@ -4888,13 +4909,12 @@ function VolleyballTracker() {
             <div className="confirm-actions">
               <button className="btn btn-secondary" onClick={function() { setConfirmAction(null); }}>Cancel</button>
               <button className="btn btn-danger" onClick={function() {
+                // Time and Firebase write stay outside the updater (it must be pure).
                 var now = Date.now();
-                setState(function(s) {
-                  var next = { ...s, syncTimestamp: now };
-                  mirrorIfShared(s, function() { sync.updateMeta(s.matchId, { syncTimestamp: now }); });
-                  return next;
-                });
-                autosaveState({ ...state, syncTimestamp: now });
+                setState(function(s) { return { ...s, syncTimestamp: now }; });
+                var cur = stateRef.current;
+                mirrorIfShared(cur, function() { sync.updateMeta(cur.matchId, { syncTimestamp: now }); });
+                autosaveState({ ...cur, syncTimestamp: now });
                 setConfirmAction(null);
               }}>Re-sync</button>
             </div>
