@@ -7,6 +7,7 @@ A mobile-first volleyball score tracker with timestamped point logging, multi-fo
 
 - **Live scoring** — Tap + / − to track points with set/match auto-detection
 - **Sync button** — Press at a known video moment (first serve or recording start) to align timestamps; available right on the setup screen so you can start the recording and sync *before* typing team names
+- **Warm-up set** — While the first set is being played, tap **Warm-up set?** under the set number to mark it as a warm-up (set 0): it is labelled "Warm-up" everywhere, its result is kept in the log and exports but does not count toward the match score, and the next set becomes Set 1
 - **Editable team names anywhere** — Fix a typo from the setup screen, mid-match (mirrored live to spectators), or on the match-complete screen
 - **Live Share** — Publish the match to spectators via a QR code or a link you can paste in a WhatsApp group; parents see real-time scores and submit highlights from the stands
 - **YouTube chapters** — Auto-generate a chapters file with set boundaries and highlight markers
@@ -23,7 +24,7 @@ A mobile-first volleyball score tracker with timestamped point logging, multi-fo
 1. Open the app URL in Safari
 2. Enter team names and tap **Start Match** — or, if you're in a hurry, press **Sync** first and fill in the names later
 3. Press **Sync** when the video recording starts (or at first serve) — from the setup screen or the match screen
-4. Tap **+** for each point scored, **★** to mark a highlight
+4. Tap **+** for each point scored, **★** to mark a highlight. If the first set is only a warm-up, tap **Warm-up set?** before it ends
 5. When the match ends, export in your preferred format
 
 ## Live Share
@@ -119,6 +120,7 @@ Single `index.html` file — React 18 + Babel Standalone (CDN), `mp4-muxer` ES m
 
 | Version | What shipped |
 |---|---|
+| **v4.1** | Warm-up set: mark the ongoing first set as a warm-up (set 0) from the score screen; it is excluded from the match score, later sets are renumbered in every export, the overlay and Live Share. A sync made on the setup screen before **Start Match** now survives a reload. Undo no longer writes to Firebase from inside a state updater |
 | **v4.0.1** | Autosave starts as soon as the match screen opens (not at the first point) and also saves when the app goes to the background, so a sync made during the warm-up survives iOS discarding the tab |
 | **v4.0** | First release without the beta suffix. CSV import: parent (spectator) highlights no longer break the overlay MP4 and now show as ★, like the live export; ★ highlights no longer shift the score one rally early (#73) |
 | **v3.4.8-beta** | CSV import rejects a file whose points all share the same time (instead of rendering an hour of green), and warns about runs of same-time points |

@@ -336,7 +336,7 @@ var OVERLAY_STAR_SEC = 5;
 var HIGHLIGHT_RALLY_LEAD_MS = 60000;
 var LOCALSTORAGE_KEY = "scorelayer_match_autosave";
 var LOCALSTORAGE_PARENT_NAME_KEY = "scorelayer_parent_name";
-var APP_VERSION = "4.0.1";
+var APP_VERSION = "4.1";
 var DONATE_URL = "https://revolut.me/jpasotto";
 
 // --- Live Share (Firebase RTDB) ---
@@ -755,6 +755,47 @@ function isSetWon(pA, pB, target) {
   return (pA >= target || pB >= target) && Math.abs(pA - pB) >= MIN_LEAD;
 }
 
+// --- Warm-up set ---
+// With warmupSet on, set 1 is a warm-up: it is labelled "Warm-up", later sets
+// are renumbered (effective offset -1) and its result is kept in setHistory
+// (warmup:true) but never added to setsA/setsB.
+function effectiveSetOffset(state) {
+  if (!state) return 0;
+  return state.warmupSet ? -1 : (state.setNumberOffset || 0);
+}
+
+// The flag can be switched on or off only while set 1 is still being played,
+// so no recorded set score ever has to be rewritten.
+function canToggleWarmup(state) {
+  return !!(state && state.matchStarted && !state.matchOver && !state.extraSetMode &&
+    state.currentSet === 1 && (state.setHistory || []).length === 0);
+}
+
+// Rebuild the live score from a point log (used by undo). Same rules as
+// scorePoint, including the warm-up set.
+function replayPointLog(log, warmupSet) {
+  var setsA = 0, setsB = 0, pointsA = 0, pointsB = 0, currentSet = 1;
+  var sh = [];
+  for (var j = 0; j < log.length; j++) {
+    var entry = log[j];
+    if (entry.correction) {
+      pointsA = entry.pointsA;
+      pointsB = entry.pointsB;
+    } else {
+      if (entry.team === "A") pointsA++; else pointsB++;
+      var target = getTargetPoints(setsA, setsB);
+      if (isSetWon(pointsA, pointsB, target)) {
+        var wA = pointsA > pointsB;
+        var isWarmup = !!warmupSet && currentSet === 1;
+        sh.push(isWarmup ? { winnerA: wA, scoreA: pointsA, scoreB: pointsB, warmup: true } : { winnerA: wA, scoreA: pointsA, scoreB: pointsB });
+        if (!isWarmup) { if (wA) setsA++; else setsB++; }
+        pointsA = 0; pointsB = 0; currentSet++;
+      }
+    }
+  }
+  return { setsA: setsA, setsB: setsB, pointsA: pointsA, pointsB: pointsB, currentSet: currentSet, setHistory: sh };
+}
+
 function createInitialState() {
   return {
     teamA: "Home",
@@ -772,6 +813,7 @@ function createInitialState() {
     currentSet: 1,
     extraSetMode: false,
     setNumberOffset: 0,
+    warmupSet: false,
     // v3 Live Share (additive; v2.9.4 ignores these)
     role: "solo",          // "solo" | "scorekeeper" | "spectator"
     isShared: false,
@@ -787,8 +829,10 @@ var SCREEN = { SETUP: "setup", MATCH: "match", CSV_IMPORT: "csv_import", SPECTAT
 // Save from the moment the match screen opens, not from the first point:
 // iOS can discard a backgrounded tab during the warm-up, and the sync,
 // team names and matchId must survive that reload.
+// Also save on the setup screen once Sync was pressed, so a sync made before
+// Start match survives too.
 function shouldAutosave(state) {
-  return !!(state && state.matchStarted);
+  return !!(state && (state.matchStarted || state.syncTimestamp));
 }
 
 function autosaveState(state) {
@@ -802,6 +846,7 @@ function autosaveState(state) {
       syncTimestamp: state.syncTimestamp, currentSet: state.currentSet,
       extraSetMode: state.extraSetMode || false,
       setNumberOffset: state.setNumberOffset || 0,
+      warmupSet: !!state.warmupSet,
       // v3: matchId persists so a scorekeeper resuming after refresh can re-join their share.
       // role/isShared are derived at load time (URL or explicit user action), not from cache.
       matchId: state.matchId || null,
@@ -815,7 +860,7 @@ function loadAutosave() {
     var raw = localStorage.getItem(LOCALSTORAGE_KEY);
     if (!raw) return null;
     var data = JSON.parse(raw);
-    if (!data.matchStarted) return null;
+    if (!data.matchStarted && !data.syncTimestamp) return null;
     return data;
   } catch (e) { return null; }
 }
@@ -861,13 +906,14 @@ function generateSRT(pointLog, syncTimestamp, teamA, teamB, setNumberOffset) {
   return lines.join("\n");
 }
 
-function generateCSV(pointLog, syncTimestamp, teamA, teamB, matchTitle, parentHighlights) {
+function generateCSV(pointLog, syncTimestamp, teamA, teamB, matchTitle, parentHighlights, setNumberOffset) {
+  var setOff = setNumberOffset || 0;
   var header = "Index,WallClock,VideoOffset_ms,Set,PointsA,PointsB,SetsA,SetsB,ScoringTeam,Correction,Highlight,HighlightNote,MatchTitle,ScoreDisplay";
   var rows = pointLog.map(function(p, i) {
     var offset = syncTimestamp ? p.timestamp - syncTimestamp : "";
     var title = (matchTitle || "").replace(/"/g, '""');
     var displayPrefix = p.highlight ? "\u2605 " : "";
-    return [i + 1, formatClockTime(p.wallClock), offset, p.setNum, p.pointsA, p.pointsB, p.setsA || 0, p.setsB || 0, p.team === "A" ? teamA : teamB, p.correction ? "Y" : "N", p.highlight ? "Y" : "N", '"' + ((p.highlightNote || "").replace(/"/g, '""')) + '"', '"' + title + '"', '"' + displayPrefix + teamA + " " + p.pointsA + "-" + p.pointsB + " " + teamB + '"'].join(",");
+    return [i + 1, formatClockTime(p.wallClock), offset, p.setNum + setOff, p.pointsA, p.pointsB, p.setsA || 0, p.setsB || 0, p.team === "A" ? teamA : teamB, p.correction ? "Y" : "N", p.highlight ? "Y" : "N", '"' + ((p.highlightNote || "").replace(/"/g, '""')) + '"', '"' + title + '"', '"' + displayPrefix + teamA + " " + p.pointsA + "-" + p.pointsB + " " + teamB + '"'].join(",");
   });
   // Append parent-submitted highlights (Live Share). They share the same column
   // schema; ScoringTeam=PARENT marks them, Highlight=Y, HighlightNote carries the message.
@@ -1317,8 +1363,10 @@ function buildOverlayEntries(pointLog, syncTimestamp, teamA, teamB, matchTitle, 
     var gapSec   = rawEndSec - startSec;
 
     if (isSetEnd && gapSec >= MIN_GAP) {
-      var newSetsA = setsA + (p.pointsA > p.pointsB ? 1 : 0);
-      var newSetsB = setsB + (p.pointsB > p.pointsA ? 1 : 0);
+      // Take the set score from the next point: a warm-up set doesn't count.
+      var nextP    = pointLog[i + 1];
+      var newSetsA = nextP.setsA || 0;
+      var newSetsB = nextP.setsB || 0;
       var qrStart  = startSec + QR_LEAD;
       var qrEnd    = rawEndSec - QR_TRAIL;
 
@@ -2027,7 +2075,7 @@ function parseCSVToEntries(csvText, matchTitle) {
     dataRows.push({
       rowLabel: iIndex !== -1 && row[iIndex] ? row[iIndex].trim() : String(i),
       offset_ms: offset,
-      setNum: parseInt(row[iSet], 10) || 1,
+      setNum: isNaN(parseInt(row[iSet], 10)) ? 1 : parseInt(row[iSet], 10),
       pointsA: parseInt(row[iPA], 10) || 0,
       pointsB: parseInt(row[iPB], 10) || 0,
       setsA: hasSetsColumns ? (parseInt(row[iSA], 10) || 0) : -1,
@@ -2061,7 +2109,7 @@ function parseCSVToEntries(csvText, matchTitle) {
       setsB = d.setsB;
     } else {
       // Infer from set transitions for older CSVs without SetsA/SetsB columns
-      if (d.setNum > prevSetNum && prevSetNum > 0) {
+      if (d.setNum > prevSetNum && j > 0) {
         if (prevPointsA > prevPointsB) setsA++;
         else if (prevPointsB > prevPointsA) setsB++;
       }
@@ -2090,8 +2138,9 @@ function parseCSVToEntries(csvText, matchTitle) {
     var QR_LEAD_CSV = 20, QR_TRAIL_CSV = 40, MIN_GAP_CSV = 61;
 
     if (csvIsSetBreak && csvSetWon && csvGapSec >= MIN_GAP_CSV) {
-      var csvNewSetsA = setsA + (d.pointsA > d.pointsB ? 1 : 0);
-      var csvNewSetsB = setsB + (d.pointsB > d.pointsA ? 1 : 0);
+      // Next row's SetsA/SetsB when present: a warm-up set doesn't count.
+      var csvNewSetsA = hasSetsColumns ? csvNextP.setsA : setsA + (d.pointsA > d.pointsB ? 1 : 0);
+      var csvNewSetsB = hasSetsColumns ? csvNextP.setsB : setsB + (d.pointsB > d.pointsA ? 1 : 0);
       var csvQrStart = startSec + QR_LEAD_CSV;
       var csvQrEnd   = rawEndSec - QR_TRAIL_CSV;
       entries.push({
@@ -2099,7 +2148,7 @@ function parseCSVToEntries(csvText, matchTitle) {
         start: Math.round(startSec   * 1000) / 1000,
         end:   Math.round(csvQrStart * 1000) / 1000,
         score: teamA + "  " + d.pointsA + " : " + d.pointsB + "  " + teamB,
-        set_info: "Set " + d.setNum, title: title,
+        set_info: formatSetLabel(d.setNum, 0), title: title,
         sets_score: "Sets " + setsA + ":" + setsB,
         highlight: false, highlightNote: null,
       });
@@ -2108,7 +2157,7 @@ function parseCSVToEntries(csvText, matchTitle) {
         start: Math.round(csvQrStart * 1000) / 1000,
         end:   Math.round(csvQrEnd   * 1000) / 1000,
         score: teamA + "  " + d.pointsA + " : " + d.pointsB + "  " + teamB,
-        set_info: "Set " + d.setNum, title: title,
+        set_info: formatSetLabel(d.setNum, 0), title: title,
         sets_score: "Sets " + csvNewSetsA + ":" + csvNewSetsB,
         highlight: false, highlightNote: null,
       });
@@ -2117,7 +2166,7 @@ function parseCSVToEntries(csvText, matchTitle) {
         start: Math.round(csvQrEnd   * 1000) / 1000,
         end:   Math.round(rawEndSec  * 1000) / 1000,
         score: teamA + "  0 : 0  " + teamB,
-        set_info: "Set " + (d.setNum + 1), title: title,
+        set_info: formatSetLabel(d.setNum + 1, 0), title: title,
         sets_score: "Sets " + csvNewSetsA + ":" + csvNewSetsB,
         highlight: false, highlightNote: null,
       });
@@ -2134,7 +2183,7 @@ function parseCSVToEntries(csvText, matchTitle) {
           type: 'score',
           start: Math.round(startSec * 1000) / 1000,
           end:   Math.round(csvSplitSec * 1000) / 1000,
-          score: csvScoreText, set_info: "Set " + d.setNum, title: title,
+          score: csvScoreText, set_info: formatSetLabel(d.setNum, 0), title: title,
           sets_score: "Sets " + setsA + ":" + setsB,
           highlight: true, highlightNote: csvHlNote,
         });
@@ -2142,7 +2191,7 @@ function parseCSVToEntries(csvText, matchTitle) {
           type: 'score',
           start: Math.round(csvSplitSec * 1000) / 1000,
           end:   Math.round(endSec      * 1000) / 1000,
-          score: csvScoreText, set_info: "Set " + d.setNum, title: title,
+          score: csvScoreText, set_info: formatSetLabel(d.setNum, 0), title: title,
           sets_score: "Sets " + setsA + ":" + setsB,
           highlight: false, highlightNote: null,
         });
@@ -2151,7 +2200,7 @@ function parseCSVToEntries(csvText, matchTitle) {
           type: 'score',
           start: Math.round(startSec * 1000) / 1000,
           end:   Math.round(endSec   * 1000) / 1000,
-          score: csvScoreText, set_info: "Set " + d.setNum, title: title,
+          score: csvScoreText, set_info: formatSetLabel(d.setNum, 0), title: title,
           sets_score: "Sets " + setsA + ":" + setsB,
           highlight: csvIsHl, highlightNote: csvHlNote,
         });
@@ -2757,7 +2806,8 @@ var sync = (function() {
       teamA: state.teamA,
       teamB: state.teamB,
       matchTitle: state.matchTitle || "",
-      setNumberOffset: state.setNumberOffset || 0,
+      // Effective label offset (warm-up set → -1), so spectators need no new field.
+      setNumberOffset: effectiveSetOffset(state),
       syncTimestamp: state.syncTimestamp || null,
       currentSet: state.currentSet,
       setsA: state.setsA,
@@ -3158,7 +3208,7 @@ function SpectatorView(props) {
     .filter(function(p) { return p.setWon === true && !p.correction; })
     .map(function(p) { return { setNum: p.setNum, scoreA: p.pointsA, scoreB: p.pointsB }; });
 
-  var setLabel = formatSetLabel(state.currentSet, state.setNumberOffset || 0);
+  var setLabel = formatSetLabel(state.currentSet, effectiveSetOffset(state));
   var connected = state.matchStarted || state.pointLog.length > 0;
 
   return (
@@ -3203,7 +3253,7 @@ function SpectatorView(props) {
             var aWon = s.scoreA > s.scoreB;
             return (
               <div className="spectator-prev-set-row" key={i}>
-                <span className="spectator-prev-set-label">{formatSetLabel(s.setNum, state.setNumberOffset || 0)}</span>
+                <span className="spectator-prev-set-label">{formatSetLabel(s.setNum, effectiveSetOffset(state))}</span>
                 <span className={"spectator-prev-set-score " + (aWon ? "a-won" : "b-won")}>
                   <span className={aWon ? "winner" : ""}>{s.scoreA}</span>
                   <span className="spectator-prev-set-dash">–</span>
@@ -3318,7 +3368,7 @@ function SpectatorView(props) {
             var offsetMs = state.syncTimestamp ? (h.clientTimestamp - state.syncTimestamp) : null;
             var offsetTxt = (offsetMs != null && offsetMs >= 0) ? msToChapterTime(offsetMs) : formatClockTime(h.clientTimestamp);
             var snap = h.snapshot;
-            var setLbl = snap ? formatSetLabel(snap.setNum, state.setNumberOffset || 0) : null;
+            var setLbl = snap ? formatSetLabel(snap.setNum, effectiveSetOffset(state)) : null;
             var scoreTxt = snap ? (snap.pointsA + "–" + snap.pointsB) : null;
             var tagLabel = h.tag ? (TECH_HIGHLIGHT_TAG_LABELS[h.tag] || h.tag) : null;
             return (
@@ -3524,7 +3574,7 @@ function VolleyballTracker() {
       return;
     }
     var saved = loadAutosave();
-    if (saved && saved.matchStarted) {
+    if (saved) {
       setConfirmAction("restore");
       window.__scorelayer_autosave = saved;
     }
@@ -3697,8 +3747,12 @@ function VolleyballTracker() {
       var newSetHistory = s.setHistory.slice();
       if (setWon) {
         var winnerA = pointsA > pointsB;
-        newSetHistory.push({ winnerA: winnerA, scoreA: pointsA, scoreB: pointsB });
-        if (s.extraSetMode) {
+        var isWarmupSet = !!s.warmupSet && currentSet === 1 && !s.extraSetMode;
+        newSetHistory.push(isWarmupSet ? { winnerA: winnerA, scoreA: pointsA, scoreB: pointsB, warmup: true } : { winnerA: winnerA, scoreA: pointsA, scoreB: pointsB });
+        if (isWarmupSet) {
+          // Warm-up set: keep the result, don't count it toward the match.
+          pointsA = 0; pointsB = 0; currentSet++;
+        } else if (s.extraSetMode) {
           // Extra set: record the result and return to match-over without changing setsA/setsB
           matchOver = true;
         } else {
@@ -3730,32 +3784,33 @@ function VolleyballTracker() {
   }, []);
 
   const undoLastPoint = useCallback(function() {
+    // Computed from the committed state outside the updater, so the Firebase
+    // write happens once (updaters must be pure, see CLAUDE.md).
+    var cur = stateRef.current;
+    if (cur.pointLog.length === 0) return;
+    var newLog = cur.pointLog.slice(0, -1);
+    var r = replayPointLog(newLog, cur.warmupSet);
+    var next = { ...cur, ...r, pointLog: newLog, matchOver: false };
     setState(function(s) {
-      if (s.pointLog.length === 0) return s;
-      var newLog = s.pointLog.slice(0, -1);
-      var setsA = 0, setsB = 0, pointsA = 0, pointsB = 0, currentSet = 1;
-      var sh = [];
-      for (var j = 0; j < newLog.length; j++) {
-        var entry = newLog[j];
-        if (entry.correction) {
-          pointsA = entry.pointsA;
-          pointsB = entry.pointsB;
-        } else {
-          if (entry.team === "A") pointsA++; else pointsB++;
-          var target = getTargetPoints(setsA, setsB);
-          if (isSetWon(pointsA, pointsB, target)) {
-            var wA = pointsA > pointsB;
-            sh.push({ winnerA: wA, scoreA: pointsA, scoreB: pointsB });
-            if (wA) setsA++; else setsB++;
-            pointsA = 0; pointsB = 0; currentSet++;
-          }
-        }
-      }
-      var next = { ...s, pointsA: pointsA, pointsB: pointsB, setsA: setsA, setsB: setsB, currentSet: currentSet, setHistory: sh, pointLog: newLog, matchOver: false };
-      // Undo rewrites the entire log (not append-only), so replace on the server too.
-      mirrorIfShared(s, function() { sync.replacePointLog(s.matchId, newLog, sync.buildMetaPatch(next)); });
-      return next;
+      if (s.pointLog !== cur.pointLog) return s;
+      return { ...s, ...r, pointLog: newLog, matchOver: false };
     });
+    // Undo rewrites the entire log (not append-only), so replace on the server too.
+    mirrorIfShared(cur, function() { sync.replacePointLog(cur.matchId, newLog, sync.buildMetaPatch(next)); });
+  }, []);
+
+  // Warm-up set toggle (only while set 1 is being played; see canToggleWarmup).
+  const toggleWarmupSet = useCallback(function() {
+    var cur = stateRef.current;
+    setConfirmAction(null);
+    if (!canToggleWarmup(cur)) return;
+    var on = !cur.warmupSet;
+    setState(function(s) { return canToggleWarmup(s) ? { ...s, warmupSet: on } : s; });
+    var next = { ...cur, warmupSet: on };
+    // Live Share gets the effective label offset: no new meta field, so no
+    // Firebase rules change is needed.
+    mirrorIfShared(cur, function() { sync.updateMeta(cur.matchId, { setNumberOffset: effectiveSetOffset(next) }); });
+    autosaveState(next);
   }, []);
 
   const toggleHighlight = useCallback(function(logIndex) {
@@ -3963,8 +4018,8 @@ function VolleyballTracker() {
   const restoreAutosave = useCallback(function() {
     var saved = window.__scorelayer_autosave;
     if (saved) {
-      setState({ ...createInitialState(), extraSetMode: false, setNumberOffset: 0, ...saved, role: "solo", isShared: false });
-      setScreen(SCREEN.MATCH);
+      setState({ ...createInitialState(), extraSetMode: false, setNumberOffset: 0, warmupSet: false, ...saved, role: "solo", isShared: false });
+      setScreen(saved.matchStarted ? SCREEN.MATCH : SCREEN.SETUP);
       delete window.__scorelayer_autosave;
       if (saved.matchId) rejoinShare(saved.matchId);
     }
@@ -4022,7 +4077,7 @@ function VolleyballTracker() {
   function openExport(type) {
     var content = "";
     var fname = "scorelayer_" + state.teamA + "_vs_" + state.teamB;
-    var offset = state.setNumberOffset || 0;
+    var offset = effectiveSetOffset(state);
     if (type === "srt") {
       content = generateSRT(state.pointLog, state.syncTimestamp, state.teamA, state.teamB, offset);
       fname += ".srt";
@@ -4051,11 +4106,11 @@ function VolleyballTracker() {
         return;
       }
     } else if (type === "hlsrt") {
-      content = generateHighlightsSRT(state.pointLog, state.syncTimestamp, state.teamA, state.teamB, state.setNumberOffset || 0, state.parentHighlights);
+      content = generateHighlightsSRT(state.pointLog, state.syncTimestamp, state.teamA, state.teamB, effectiveSetOffset(state), state.parentHighlights);
       fname += "_highlights.srt";
       if (!content) { window.alert("No highlights marked or no sync point set."); return; }
     } else {
-      content = generateCSV(state.pointLog, state.syncTimestamp, state.teamA, state.teamB, state.matchTitle, state.parentHighlights);
+      content = generateCSV(state.pointLog, state.syncTimestamp, state.teamA, state.teamB, state.matchTitle, state.parentHighlights, effectiveSetOffset(state));
       fname += ".csv";
     }
     var exportEventMap = { srt: 'SRT', fcpxml: 'FCPXML', ass: 'ASS', chroma: 'ChromaScript', chapters: 'Chapters', hlsrt: 'HlSRT', csv: 'CSV' };
@@ -4067,7 +4122,7 @@ function VolleyballTracker() {
 
   function downloadChromaKit() {
     trackEvent('Export', 'ChromaKit');
-    var offset = state.setNumberOffset || 0;
+    var offset = effectiveSetOffset(state);
     var ass = generateASS(state.pointLog, state.syncTimestamp, state.teamA, state.teamB, state.matchTitle, offset);
     var sh = generateChromaScript(state.pointLog, state.syncTimestamp, state.teamA, state.teamB, state.matchTitle, offset);
     var readme = generateReadme(state.teamA, state.teamB);
@@ -4086,7 +4141,7 @@ function VolleyballTracker() {
 
   function downloadCSV() {
     trackEvent('Export', 'CSV');
-    var content = generateCSV(state.pointLog, state.syncTimestamp, state.teamA, state.teamB, state.matchTitle, state.parentHighlights);
+    var content = generateCSV(state.pointLog, state.syncTimestamp, state.teamA, state.teamB, state.matchTitle, state.parentHighlights, effectiveSetOffset(state));
     var fname = "scorelayer_" + state.teamA + "_vs_" + state.teamB + ".csv";
     var blob = new Blob([content], { type: "text/csv" });
     shareOrDownload(blob, fname, "text/csv");
@@ -4096,7 +4151,7 @@ function VolleyballTracker() {
   async function handleGenerateMP4() {
     if (isEncoding) return;
 
-    var entries = buildOverlayEntries(state.pointLog, state.syncTimestamp, state.teamA, state.teamB, state.matchTitle, state.setNumberOffset || 0, state.parentHighlights || []);
+    var entries = buildOverlayEntries(state.pointLog, state.syncTimestamp, state.teamA, state.teamB, state.matchTitle, effectiveSetOffset(state), state.parentHighlights || []);
     if (entries.length === 0) {
       window.alert("No sync point set or no points recorded.");
       return;
@@ -4465,13 +4520,18 @@ function VolleyballTracker() {
             </div>
             <div style={{ marginLeft: 16, textAlign: "center" }}>
               {state.extraSetMode && <div style={{ background: "var(--warning)", color: "#000", fontSize: 9, fontWeight: 700, letterSpacing: 1, padding: "2px 6px", borderRadius: 3, marginBottom: 2 }}>EXTRA SET</div>}
+              {canToggleWarmup(state) && (
+                <button className="btn btn-small" style={{ fontSize: 9, padding: "2px 6px", marginBottom: 2 }} onClick={function() { setConfirmAction("warmup"); }}>
+                  {state.warmupSet ? "Undo warm-up" : "Warm-up set?"}
+                </button>
+              )}
               {(function() {
-                var lbl = formatSetLabel(state.currentSet, state.setNumberOffset || 0);
+                var lbl = formatSetLabel(state.currentSet, effectiveSetOffset(state));
                 var isWarmup = lbl === "Warm-up";
                 return (
                   <>
                     <div className="set-label">{isWarmup ? "Warm-up" : "Set"}</div>
-                    <div className="set-score" style={{ color: "var(--text-dim)", fontSize: isWarmup ? 12 : undefined }}>{isWarmup ? "WU" : state.currentSet + (state.setNumberOffset || 0)}</div>
+                    <div className="set-score" style={{ color: "var(--text-dim)", fontSize: isWarmup ? 12 : undefined }}>{isWarmup ? "WU" : state.currentSet + effectiveSetOffset(state)}</div>
                   </>
                 );
               })()}
@@ -4590,7 +4650,7 @@ function VolleyballTracker() {
                 return (
                   <div className={"log-entry" + (p.highlight ? " is-highlight" : "")} key={key}>
                     <span className="log-time">{formatClockTime(p.wallClock)}</span>
-                    <span className="log-set">{(function() { var lbl = formatSetLabel(p.setNum, state.setNumberOffset || 0); return lbl === "Warm-up" ? "WU" : "S" + (p.setNum + (state.setNumberOffset || 0)); })()}</span>
+                    <span className="log-set">{(function() { var lbl = formatSetLabel(p.setNum, effectiveSetOffset(state)); return lbl === "Warm-up" ? "WU" : "S" + (p.setNum + effectiveSetOffset(state)); })()}</span>
                     <span className="log-highlight" onClick={function(e) { e.stopPropagation(); toggleHighlight(key); }}>
                       {p.highlight ? "\u2605" : "\u2606"}
                     </span>
@@ -4635,7 +4695,7 @@ function VolleyballTracker() {
                   var offsetMs = state.syncTimestamp ? (h.clientTimestamp - state.syncTimestamp) : null;
                   var offsetTxt = (offsetMs != null && offsetMs >= 0) ? msToChapterTime(offsetMs) : "\u2014";
                   var snap = h.snapshot;
-                  var setLbl = snap ? formatSetLabel(snap.setNum, state.setNumberOffset || 0) : null;
+                  var setLbl = snap ? formatSetLabel(snap.setNum, effectiveSetOffset(state)) : null;
                   var tagLabel = h.tag ? (TECH_HIGHLIGHT_TAG_LABELS[h.tag] || h.tag) : null;
                   return (
                     <div className={"parent-entry" + (h.deleted ? " parent-entry-deleted" : "")} key={h.id}>
@@ -4680,7 +4740,7 @@ function VolleyballTracker() {
             <span style={{ color: "var(--team-b)" }}>{state.setsB}</span>
           </div>
           <div className="set-details">
-            {state.setHistory.map(function(sh, i) { return <div key={i}>{formatSetLabel(i + 1, state.setNumberOffset || 0)}: {sh.scoreA}&#8211;{sh.scoreB}</div>; })}
+            {state.setHistory.map(function(sh, i) { return <div key={i}>{formatSetLabel(i + 1, effectiveSetOffset(state))}: {sh.scoreA}&#8211;{sh.scoreB}</div>; })}
           </div>
 
           {/* Editable team names */}
@@ -4697,13 +4757,16 @@ function VolleyballTracker() {
           <div style={{ display: "flex", flexDirection: "column", gap: 6, width: "100%", maxWidth: 300, alignItems: "center" }}>
             <span style={{ fontSize: 11, fontWeight: 600, letterSpacing: 2, textTransform: "uppercase", color: "var(--text-dim)" }}>Set Numbering</span>
             <div className="position-toggle" style={{ width: "100%" }}>
-              <button className={(state.setNumberOffset || 0) === -1 ? "active" : ""} onClick={function() { setState(function(s) { return { ...s, setNumberOffset: -1 }; }); }}>&#8722;1</button>
-              <button className={(state.setNumberOffset || 0) === 0 ? "active" : ""} onClick={function() { setState(function(s) { return { ...s, setNumberOffset: 0 }; }); }}>0</button>
-              <button className={(state.setNumberOffset || 0) === 1 ? "active" : ""} onClick={function() { setState(function(s) { return { ...s, setNumberOffset: 1 }; }); }}>+1</button>
+              <button disabled={!!state.warmupSet} className={(state.setNumberOffset || 0) === -1 ? "active" : ""} onClick={function() { setState(function(s) { return { ...s, setNumberOffset: -1 }; }); }}>&#8722;1</button>
+              <button disabled={!!state.warmupSet} className={(state.setNumberOffset || 0) === 0 ? "active" : ""} onClick={function() { setState(function(s) { return { ...s, setNumberOffset: 0 }; }); }}>0</button>
+              <button disabled={!!state.warmupSet} className={(state.setNumberOffset || 0) === 1 ? "active" : ""} onClick={function() { setState(function(s) { return { ...s, setNumberOffset: 1 }; }); }}>+1</button>
             </div>
-            {(state.setNumberOffset || 0) !== 0 && (
+            {state.warmupSet && (
+              <span style={{ fontSize: 11, color: "var(--text-dim)", fontFamily: "var(--font-mono)" }}>Warm-up set on: set 1 → Warm-up</span>
+            )}
+            {!state.warmupSet && (state.setNumberOffset || 0) !== 0 && (
               <span style={{ fontSize: 11, color: "var(--warning)", fontFamily: "var(--font-mono)" }}>
-                Set 1 → {formatSetLabel(1, state.setNumberOffset || 0)}
+                Set 1 → {formatSetLabel(1, effectiveSetOffset(state))}
               </span>
             )}
           </div>
@@ -4895,6 +4958,29 @@ function VolleyballTracker() {
                 } else { resetMatch(); }
                 setConfirmAction(null);
               }}>{confirmAction === "end" ? "End Match" : "Reset"}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========== WARM-UP SET CONFIRM DIALOG ========== */}
+      {confirmAction === "warmup" && (
+        <div className="confirm-overlay" onClick={function() { setConfirmAction(null); }}>
+          <div className="confirm-dialog" onClick={function(e) { e.stopPropagation(); }}>
+            {state.warmupSet ? (
+              <>
+                <h3>Count this set again?</h3>
+                <p>The ongoing set becomes Set 1 again and its result will count toward the match score.</p>
+              </>
+            ) : (
+              <>
+                <h3>Mark as warm-up set?</h3>
+                <p>The ongoing set becomes Set 0 (Warm-up). Its result is kept in the log and exports but does not count toward the match score. The next set will be Set 1.</p>
+              </>
+            )}
+            <div className="confirm-actions">
+              <button className="btn btn-secondary" onClick={function() { setConfirmAction(null); }}>Cancel</button>
+              <button className="btn btn-primary" onClick={toggleWarmupSet}>{state.warmupSet ? "Count it" : "Warm-up"}</button>
             </div>
           </div>
         </div>
